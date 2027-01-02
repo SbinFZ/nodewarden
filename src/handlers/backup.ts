@@ -36,6 +36,7 @@ import {
   type RemoteBackupTransferSession,
   type RemoteBackupFile,
   createRemoteBackupTransferSession,
+  isTransientWebDavError,
   deleteRemoteBackupFile,
   downloadRemoteBackupFile,
   ensureRemoteRestoreCandidate,
@@ -323,7 +324,11 @@ export async function executeConfiguredBackup(
   }) => Promise<void>) | null,
   auditMetadata?: Record<string, unknown> | null
 ): Promise<{ fileName: string; fileSize: number; remotePath: string; provider: string }> {
-  const maxArchiveUploadAttempts = 3;
+  // A scheduled retry belongs to a later cron tick, not an inner upload loop.
+  const maxArchiveUploadAttempts = trigger === 'scheduled' ? 1 : 3;
+  let stage = 'archive';
+  let uploadVerificationAttempts = 0;
+  let attachmentIndexFallback = false;
   const touchLease = async () => {
     await keepAlive?.();
   };
@@ -380,9 +385,30 @@ export async function executeConfiguredBackup(
     const remoteSession = createRemoteBackupTransferSession(destination);
     if (destination.includeAttachments) {
       await touchLease();
-      const remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession);
-      const pendingAttachments = (archive.manifest.attachmentBlobs || [])
-        .filter((attachment) => remoteAttachmentIndex.get(attachment.blobName) !== attachment.sizeBytes);
+      stage = 'attachment_index_read';
+      const blobs = archive.manifest.attachmentBlobs || [];
+      let remoteAttachmentIndex = new Map<string, number>();
+      if (blobs.length) {
+        try {
+          remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession);
+        } catch (error) {
+          // The index is an optimization. When it is unavailable, we can still
+          // verify a small set of existing remote blobs individually. Never
+          // replace an unreadable index with a partial one or omit a blob.
+          if (destination.type !== 'webdav' || !isTransientWebDavError(error) || blobs.length > 8) throw error;
+          attachmentIndexFallback = true;
+          stage = 'attachment_stat';
+          for (const blob of blobs) {
+            const stat = await remoteSession.stat(`attachments/${blob.blobName}`);
+            if (stat?.size !== blob.sizeBytes) throw error;
+            remoteAttachmentIndex.set(blob.blobName, blob.sizeBytes);
+          }
+        }
+      }
+      stage = 'attachment_upload';
+      const pendingAttachments = blobs.filter(
+        (attachment) => remoteAttachmentIndex.get(attachment.blobName) !== attachment.sizeBytes
+      );
       const attachmentSyncBatchSize = getRemoteAttachmentSyncBatchSize(destination);
       for (let i = 0; i < pendingAttachments.length; i += attachmentSyncBatchSize) {
         await touchLease();
@@ -396,11 +422,12 @@ export async function executeConfiguredBackup(
           remoteAttachmentIndex.set(attachment.blobName, attachment.sizeBytes);
         }
         await touchLease();
+        stage = 'attachment_index_write';
         await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex);
       }
     }
     let upload: Awaited<ReturnType<typeof uploadBackupArchive>> | null = null;
-    let uploadVerificationMethod: 'metadata' | 'download' | null = null;
+    let uploadVerificationMethod: 'metadata' | 'download' | 'byte_compare' | null = null;
     for (let attempt = 1; attempt <= maxArchiveUploadAttempts; attempt++) {
       await touchLease();
       await progress?.({
@@ -410,7 +437,10 @@ export async function executeConfiguredBackup(
         stageTitle: 'txt_backup_remote_run_progress_upload_title',
         stageDetail: 'txt_backup_remote_run_progress_upload_detail',
       });
+      stage = 'archive_upload';
       upload = await remoteSession.uploadArchive(archive.bytes, archive.fileName);
+      stage = 'archive_verification';
+      uploadVerificationAttempts += 1;
       try {
         await touchLease();
         await progress?.({
@@ -420,9 +450,13 @@ export async function executeConfiguredBackup(
           stageTitle: 'txt_backup_remote_run_progress_verify_title',
           stageDetail: 'txt_backup_remote_run_progress_verify_detail',
         });
-        uploadVerificationMethod = await verifyUploadedBackupArchive(remoteSession, archive);
+        uploadVerificationMethod = upload.verifiedAfterPutError
+          ? 'byte_compare'
+          : await verifyUploadedBackupArchive(remoteSession, archive);
         break;
       } catch (error) {
+        // A failed read does not establish that the uploaded archive is bad.
+        if (!(error instanceof Error) || !/^Remote backup ZIP (checksum|size) verification failed$/.test(error.message)) throw error;
         await remoteSession.deleteFile(archive.fileName).catch(() => undefined);
         if (attempt === maxArchiveUploadAttempts) {
           const message = error instanceof Error ? error.message : 'Remote backup ZIP verification failed';
@@ -433,6 +467,7 @@ export async function executeConfiguredBackup(
     if (!upload) {
       throw new Error('Backup archive upload failed');
     }
+    stage = 'cleanup';
     let prunedFileCount = 0;
     let pruneErrorMessage: string | null = null;
     try {
@@ -467,7 +502,8 @@ export async function executeConfiguredBackup(
       remotePath: upload.remotePath,
       fileName: archive.fileName,
       fileBytes: archive.bytes.byteLength,
-      uploadVerificationAttempts: maxArchiveUploadAttempts,
+      uploadVerificationAttempts,
+      attachmentIndexFallback,
       uploadVerificationMethod,
       prunedFileCount,
       pruneError: pruneErrorMessage,
@@ -502,6 +538,9 @@ export async function executeConfiguredBackup(
     await touchLease();
     await writeAuditLog(storage, actorUserId, `admin.backup.remote.${trigger}.failed`, 'backup', null, {
       ...getBackupDestinationSummary(destination),
+      failedStage: stage,
+      uploadVerificationAttempts,
+      attachmentIndexFallback,
       error: errorMessage,
       ...(auditMetadata || {}),
     });

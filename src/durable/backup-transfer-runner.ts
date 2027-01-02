@@ -3,12 +3,12 @@ import type { BackupDestinationRecord } from '../services/backup-config';
 import {
   BACKUP_SCHEDULER_WINDOW_MINUTES,
   requireBackupDestination,
-  hasBackupSlotBetween,
-  isBackupDueNow,
+  pendingBackupSlot,
   loadBackupSettings,
 } from '../services/backup-config';
 import {
   createRemoteBackupTransferSession,
+  isTransientWebDavError,
   downloadRemoteBackupFile,
   ensureRemoteRestoreCandidate,
 } from '../services/backup-uploader';
@@ -21,6 +21,18 @@ import {
 } from '../handlers/backup';
 import { isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
 import { zipSync } from 'fflate';
+
+// A failed destination must not be picked up again by the same cron scan.
+// Persist the budget before I/O, including across Durable Object restarts.
+const SCHEDULE_ATTEMPTS_KEY = 'backup.schedule.attempts.v1';
+const RETRY_OFFSETS_MS = [10 * 60_000, 30 * 60_000];
+
+interface ScheduledAttempt {
+  destinationId: string;
+  slot: number;
+  attempt: number;
+  retryAt: number | null;
+}
 
 const BACKUP_JOB_STATE_KEY = 'backup.job.state.v1';
 const BACKUP_JOB_LEASE_MS = 10 * 60 * 1000;
@@ -209,59 +221,62 @@ export class BackupTransferRunner {
     }
 
     let completed = 0;
-    const failures: Array<{ destinationId: string; error: string }> = [];
+    let failed = 0;
     try {
-      await this.touchJob(token);
       const storage = new StorageService(this.env.DB);
-      let scanStartMs = Date.now();
-
+      const attempts = new Map(
+        ((await this.state.storage.get<ScheduledAttempt[]>(SCHEDULE_ATTEMPTS_KEY)) || [])
+          .map((entry) => [entry.destinationId, entry])
+      );
+      const seen = new Set<string>();
+      const scanStart = Date.now();
+      // Rescan only for OTHER targets whose time arrived during a long transfer.
       while (true) {
         await this.touchJob(token);
-        const settings = await loadBackupSettings(storage, this.env, 'UTC');
-        const now = new Date();
-        const dueDestinations = settings.destinations.filter((destination) =>
-          isBackupDueNow(destination, now, BACKUP_SCHEDULER_WINDOW_MINUTES)
-          || hasBackupSlotBetween(destination, new Date(scanStartMs), now)
-        );
+        const { destinations } = await loadBackupSettings(storage, this.env, 'UTC');
+        const enabled = new Set(destinations.filter(d => d.schedule.enabled).map(d => d.id));
+        for (const id of attempts.keys()) if (!enabled.has(id)) attempts.delete(id);
+        let ran = false;
+        for (const destination of destinations) {
+          const { id } = destination;
+          if (seen.has(id)) continue;
+          const now = new Date();
+          const slot = pendingBackupSlot(destination, now);
+          if (slot === null) continue;
+          const previous = attempts.get(id);
+          let attempt = 1;
+          if (previous?.slot === slot) {
+            if (previous.retryAt === null || previous.retryAt > now.getTime()
+                || previous.attempt > RETRY_OFFSETS_MS.length) continue;
+            attempt = previous.attempt + 1;
+          } else if (slot <= scanStart - BACKUP_SCHEDULER_WINDOW_MINUTES * 60_000) {
+            // A retry requires an actual failed attempt for this slot.
+            continue;
+          }
 
-        if (!dueDestinations.length) {
-          break;
-        }
-
-        scanStartMs = now.getTime();
-        for (const destination of dueDestinations) {
-          await this.touchJob(token);
+          seen.add(id);
+          ran = true;
+          const entry: ScheduledAttempt = { destinationId: id, slot, attempt, retryAt: null };
+          attempts.set(id, entry);
+          await this.state.storage.put(SCHEDULE_ATTEMPTS_KEY, [...attempts.values()]);
           try {
-            await executeConfiguredBackup(
-              this.env,
-              storage,
-              null,
-              'scheduled',
-              destination.id,
-              () => this.touchJob(token)
-            );
+            await executeConfiguredBackup(this.env, storage, null, 'scheduled', id,
+              () => this.touchJob(token), null, { scheduledAttempt: attempt });
             completed += 1;
           } catch (error) {
-            failures.push({
-              destinationId: destination.id,
-              error: error instanceof Error ? error.message : 'Scheduled backup failed',
-            });
+            failed += 1;
+            const offset = RETRY_OFFSETS_MS[attempt - 1];
+            if (offset && destination.type === 'webdav' && isTransientWebDavError(error)) {
+              entry.retryAt = Math.max(slot + offset, Date.now() + 5 * 60_000);
+              await this.state.storage.put(SCHEDULE_ATTEMPTS_KEY, [...attempts.values()]);
+            }
           }
         }
+        if (!ran || seen.size >= enabled.size) break;
       }
 
-      return new Response(JSON.stringify({
-        ok: true,
-        completed,
-        failed: failures.length,
-        failures,
-      }), {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-        },
-      });
+      if (failed) return badRequest(`Scheduled backup failed for ${failed} destination(s)`, 500);
+      return Response.json({ ok: true, completed, failed }, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
       return badRequest(error instanceof Error ? error.message : 'Scheduled backup failed', 500);
     } finally {

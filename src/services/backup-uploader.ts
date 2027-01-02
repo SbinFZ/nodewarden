@@ -9,6 +9,16 @@ import {
 export interface BackupUploadResult {
   provider: BackupDestinationType;
   remotePath: string;
+  verifiedAfterPutError?: boolean;
+}
+
+// Only retry transport errors. Invalid credentials, bad paths, quota and
+// application errors require operator intervention.
+export function isTransientWebDavError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /WebDAV [a-z ]+ failed: (408|429|500|502|503|504|520|521|522|523|524)$/i.test(error.message)
+    || /^(?:network connection lost|fetch failed|connection reset|connection timed out)\b/i.test(error.message)
+    || error.name === 'TimeoutError';
 }
 
 export interface RemoteBackupItem {
@@ -756,8 +766,22 @@ export function createRemoteBackupTransferSession(destination: BackupDestination
   return {
     provider: adapter.provider,
     uploadArchive: async (archive: Uint8Array, fileName: string) => {
-      await putFile(fileName, archive, { contentType: 'application/zip' });
+      // A gateway can fail after the server committed a PUT. Only accept
+      // that ambiguous result if the same object can be read back byte for byte.
+      let verifiedAfterPutError = false;
+      try {
+        await putFile(fileName, archive, { contentType: 'application/zip' });
+      } catch (error) {
+        if (adapter.provider !== 'webdav' || !isTransientWebDavError(error)) throw error;
+        const stat = await adapter.stat(adapter.config, fileName).catch(() => null);
+        if (stat?.size !== archive.byteLength) throw error;
+        const remote = await adapter.download(adapter.config, fileName).catch(() => null);
+        if (!remote || remote.bytes.byteLength !== archive.byteLength ||
+            !archive.every((byte, i) => remote.bytes[i] === byte)) throw error;
+        verifiedAfterPutError = true;
+      }
       return {
+        verifiedAfterPutError,
         provider: adapter.provider,
         remotePath: adapter.provider === 'webdav'
           ? buildJoinedPath((adapter.config as WebDavBackupDestination).remotePath, fileName)

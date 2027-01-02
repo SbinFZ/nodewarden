@@ -865,74 +865,23 @@ function getBackupSlotStartsForLocalDay(
   return slots;
 }
 
-export function hasBackupSlotBetween(
-  destination: BackupDestinationRecord,
-  startInclusive: Date,
-  endExclusive: Date
-): boolean {
-  if (!destination.schedule.enabled) return false;
-  const startMs = startInclusive.getTime();
-  const endMs = endExclusive.getTime();
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return false;
-
-  const lastSuccessAt = destination.runtime.lastSuccessAt ? new Date(destination.runtime.lastSuccessAt) : null;
-  const lastSuccessMs = lastSuccessAt && Number.isFinite(lastSuccessAt.getTime())
-    ? lastSuccessAt.getTime()
-    : Number.NEGATIVE_INFINITY;
-
-  const dayCursor = new Date(startMs);
-  dayCursor.setUTCHours(0, 0, 0, 0);
-  const endDay = new Date(endMs);
-  endDay.setUTCHours(0, 0, 0, 0);
-  const checkedLocalDateKeys = new Set<string>();
-
-  while (dayCursor.getTime() <= endDay.getTime() + 24 * 60 * 60 * 1000) {
-    const localDateKey = getBackupLocalDateKey(dayCursor, destination.schedule.timezone);
-    if (!checkedLocalDateKeys.has(localDateKey)) {
-      checkedLocalDateKeys.add(localDateKey);
-      const slotStarts = getBackupSlotStartsForLocalDay(
-        localDateKey,
-        destination.schedule.timezone,
-        destination.schedule.startTime,
-        destination.schedule.intervalHours
-      );
-      for (const slotStart of slotStarts) {
-        const slotStartMs = slotStart.getTime();
-        if (slotStartMs < startMs || slotStartMs >= endMs) continue;
-        if (lastSuccessMs >= slotStartMs) continue;
-        return true;
-      }
+// The shortest supported interval is one hour. Include the previous local
+// date so a 23:55 slot can still be retried after midnight.
+export function pendingBackupSlot(destination: BackupDestinationRecord, now: Date): number | null {
+  const { schedule, runtime } = destination;
+  if (!schedule.enabled) return null;
+  const end = now.getTime();
+  const start = end - 60 * 60_000;
+  const success = runtime.lastSuccessAt ? Date.parse(runtime.lastSuccessAt) : -Infinity;
+  const days = new Set([getBackupLocalDateKey(now, schedule.timezone),
+    getBackupLocalDateKey(new Date(start), schedule.timezone)]);
+  let latest: number | null = null;
+  for (const day of days) {
+    const slots = getBackupSlotStartsForLocalDay(day, schedule.timezone, schedule.startTime, schedule.intervalHours);
+    for (const slot of slots) {
+      const ms = slot.getTime();
+      if (ms > start && ms <= end && ms > success && (latest === null || ms > latest)) latest = ms;
     }
-    dayCursor.setUTCDate(dayCursor.getUTCDate() + 1);
   }
-
-  return false;
-}
-
-export function isBackupDueNow(
-  destination: BackupDestinationRecord,
-  now: Date,
-  windowMinutes: number = BACKUP_SCHEDULER_WINDOW_MINUTES
-): boolean {
-  if (!destination.schedule.enabled) return false;
-  const toleranceMs = Math.max(1, windowMinutes) * 60 * 1000;
-  const lastSuccessAt = destination.runtime.lastSuccessAt ? new Date(destination.runtime.lastSuccessAt) : null;
-  const lastSuccessMs = lastSuccessAt && Number.isFinite(lastSuccessAt.getTime())
-    ? lastSuccessAt.getTime()
-    : Number.NEGATIVE_INFINITY;
-  const localDateKey = getBackupLocalDateKey(now, destination.schedule.timezone);
-  const slotStarts = getBackupSlotStartsForLocalDay(
-    localDateKey,
-    destination.schedule.timezone,
-    destination.schedule.startTime,
-    destination.schedule.intervalHours
-  );
-
-  for (const slotStart of slotStarts) {
-    const slotStartMs = slotStart.getTime();
-    if (now.getTime() < slotStartMs || now.getTime() >= slotStartMs + toleranceMs) continue;
-    if (lastSuccessMs >= slotStartMs) return false;
-    return true;
-  }
-  return false;
+  return latest;
 }

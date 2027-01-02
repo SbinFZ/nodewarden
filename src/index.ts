@@ -121,15 +121,12 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    void controller;
+    // Retries belong to the persisted schedule. A rejected promise also makes
+    // the Cron event reflect a failed backup instead of a successful no-op.
+    controller.noRetry();
     await ensureDatabaseInitialized(env);
-    if (dbInitError) {
-      console.error('Skipping scheduled backup because DB init failed:', dbInitError);
-      return;
-    }
-    ctx.waitUntil(runScheduledBackupIfDue(env).catch((error) => {
-      console.error('Scheduled backup failed:', error);
-    }));
+    if (dbInitError) throw new Error('Scheduled backup database initialization failed');
+    ctx.waitUntil(runScheduledBackupIfDue(env));
   },
 };
 
